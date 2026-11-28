@@ -320,3 +320,124 @@ fn dist_f64(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     let dz = b[2] - a[2];
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClassificationInfo, FeatureInfo, SignalField};
+
+    fn test_update(presence: bool, estimated_persons: Option<usize>) -> SensingUpdate {
+        SensingUpdate {
+            msg_type: "sensing_update".to_string(),
+            timestamp: 1.0,
+            source: "test".to_string(),
+            tick: 1,
+            nodes: vec![],
+            features: FeatureInfo {
+                mean_rssi: -60.0,
+                variance: 4.0,
+                motion_band_power: 7.5,
+                breathing_band_power: 0.0,
+                dominant_freq_hz: 1.0,
+                change_points: 0,
+                spectral_power: 0.0,
+            },
+            classification: ClassificationInfo {
+                motion_level: if presence { "present_moving" } else { "absent" }.to_string(),
+                presence,
+                confidence: 0.8,
+            },
+            signal_field: SignalField {
+                grid_size: [20, 1, 20],
+                values: vec![0.05; 20 * 20],
+            },
+            vital_signs: None,
+            enhanced_motion: None,
+            enhanced_breathing: None,
+            posture: None,
+            signal_quality_score: None,
+            quality_verdict: None,
+            bssid_count: None,
+            pose_keypoints: None,
+            model_status: None,
+            persons: None,
+            estimated_persons,
+            node_features: None,
+        }
+    }
+
+    fn assert_room_bounded(person: &PersonDetection) {
+        for kp in &person.keypoints {
+            assert!(kp.x.is_finite() && kp.y.is_finite() && kp.z.is_finite());
+            assert!(kp.confidence.is_finite() && (0.1..=1.0).contains(&kp.confidence));
+            assert!(
+                kp.x.abs() <= MAX_PERSON_SPREAD_M + 0.5,
+                "keypoint {} x={} escapes the room",
+                kp.name,
+                kp.x
+            );
+        }
+    }
+
+    #[test]
+    fn empty_room_has_no_synthetic_persons() {
+        assert!(derive_pose_from_sensing(&test_update(false, Some(3))).is_empty());
+    }
+
+    #[test]
+    fn two_person_layout_is_symmetric_in_room_coordinates() {
+        let persons = derive_pose_from_sensing(&test_update(true, Some(2)));
+        assert_eq!(persons.len(), 2);
+        assert_eq!(persons[0].position[0], -0.25);
+        assert_eq!(persons[1].position[0], 0.25);
+        assert_eq!(persons[0].id, 1);
+        assert_eq!(persons[1].id, 2);
+        for p in &persons {
+            assert_room_bounded(p);
+        }
+    }
+
+    #[test]
+    fn inconsistent_index_and_count_fold_back_to_a_valid_slot() {
+        // The reported regression: an index/count of 20/1 used to place the
+        // skeleton ~10 m outside the room.
+        let update = test_update(true, Some(1));
+        let person = derive_single_person_pose(&update, 20, 1);
+        assert_eq!(person.id, 1);
+        assert_eq!(person.position[0], 0.0);
+        assert_eq!(person.zone, "zone_1");
+        assert_room_bounded(&person);
+        // Saturating arithmetic must not overflow for usize::MAX wire inputs.
+        let saturated = derive_single_person_pose(&update, usize::MAX, usize::MAX);
+        assert_eq!(saturated.id, MAX_SYNTHETIC_PERSONS as u32);
+        assert_eq!(saturated.position[0], 3.75);
+        assert_room_bounded(&saturated);
+    }
+
+    #[test]
+    fn inflated_wire_person_count_is_capped() {
+        let persons = derive_pose_from_sensing(&test_update(true, Some(usize::MAX)));
+        assert_eq!(persons.len(), MAX_SYNTHETIC_PERSONS);
+        for (i, p) in persons.iter().enumerate() {
+            assert_eq!(p.id, (i + 1) as u32);
+            assert!(p.position[0].abs() <= MAX_PERSON_SPREAD_M);
+            assert_room_bounded(p);
+        }
+    }
+
+    #[test]
+    fn confidence_decay_is_floored_for_high_person_indices() {
+        let person = derive_single_person_pose(&test_update(true, Some(16)), 15, 16);
+        assert!((person.confidence - 0.8 * MIN_CONF_DECAY).abs() < 1e-9);
+        assert!(person.keypoints.iter().all(|kp| kp.confidence >= MIN_CONF_DECAY));
+    }
+
+    #[test]
+    fn walking_stride_stays_in_room_scale() {
+        let (offsets, _) = pose_offsets("walking", 1.0, 0.0, 0.0);
+        assert!((offsets[13].0 - -0.20).abs() < 1e-9);
+        assert!((offsets[14].0 - 0.23).abs() < 1e-9);
+        assert!((offsets[15].0 - -0.20).abs() < 1e-9);
+        assert!((offsets[16].0 - 0.23).abs() < 1e-9);
+    }
+}

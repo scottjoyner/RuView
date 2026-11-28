@@ -1,13 +1,15 @@
 """Hermetic contract tests for room-coordinate -> COCO-17 keypoint generation.
 
 Production conversion is `wifi-densepose-sensing-server/src/pose.rs`
-(`derive_single_person_pose` / `pose_offsets`, commit 6ff315b7). The Rust
-crate cannot be built in this worktree (its vendored `rufield` submodule is
-absent and the pinned toolchain cannot be downloaded offline), so these tests
-validate the emitted format from Python. The offset/confidence tables and
-keypoint names are parsed out of the production Rust source, so the tests are
-not a free-standing Python reimplementation: edits to the source tables break
-them. No hardware, camera, rendering, or network is used.
+(`derive_single_person_pose` / `pose_offsets`, commit 6ff315b7). The offset/
+confidence tables, bounds and keypoint names are parsed out of the production
+Rust source, so the tests are not a free-standing Python reimplementation:
+edits to the source tables or bounds break them. Source-level assertions also
+pin the single definition of the live conversion and its call sites, which a
+Python-only format test cannot catch. The scoped Rust unit tests in `pose.rs`
+are run separately with
+`cargo test -p wifi-densepose-sensing-server --bin sensing-server pose::tests`.
+No hardware, camera, rendering, or network is used.
 
 Run: python3 -m pytest tests/test_room_to_coco_keypoints.py -q -o addopts=""
 """
@@ -41,6 +43,14 @@ def _source() -> str:
 
 def _main_source() -> str:
     return MAIN_RS.read_text(encoding="utf-8")
+
+
+def _crate_sources() -> dict[str, str]:
+    """All Rust source files of the server crate, keyed by path relative to src/."""
+    return {
+        str(path.relative_to(SRC_DIR)): path.read_text(encoding="utf-8")
+        for path in sorted(SRC_DIR.rglob("*.rs"))
+    }
 
 
 def _bound(name: str) -> float:
@@ -235,10 +245,24 @@ def test_live_path_calls_fixed_room_coordinate_conversion() -> None:
     """Source contract: one conversion, in pose.rs, used by every live call site."""
     src = _source()
     main = _main_source()
+    sources = _crate_sources()
 
     assert "pub mod pose;" in main, "main.rs must declare the pose module"
     assert "pub fn derive_single_person_pose(" in src
     assert "pub fn derive_pose_from_sensing(" in src
+
+    # Exactly one definition of each live function in the whole crate, both in
+    # pose.rs. A duplicate definition anywhere (a copy in main.rs, another
+    # module, a shadowing wrapper) silently splits the live path again.
+    for fn in ("derive_single_person_pose", "derive_pose_from_sensing"):
+        definitions = [
+            path
+            for path, text in sources.items()
+            if re.search(rf"\bfn\s+{fn}\s*\(", text)
+        ]
+        assert definitions == ["pose.rs"], (
+            f"{fn} must be defined exactly once, in pose.rs; found in {definitions}"
+        )
 
     # The fixed conversion must operate on the binary's live-path structs,
     # not the parallel copies in crate::types (that mismatch is why the
@@ -247,17 +271,27 @@ def test_live_path_calls_fixed_room_coordinate_conversion() -> None:
     assert re.search(r"use crate::\{[^}]*\bSensingUpdate\b[^}]*\}", src)
     assert re.search(r"use crate::\{[^}]*\bPersonDetection\b[^}]*\}", src)
 
-    # No second (pixel-space) skeleton generator in the binary.
-    assert "fn derive_single_person_pose" not in main
-    assert "fn derive_pose_from_sensing" not in main
-    assert "120px spacing" not in main
-    assert "base_x = 320.0" not in main
+    # No second (pixel-space) skeleton generator in the live binary. (The
+    # training API has its own pixel-space sample generator; that is not a
+    # live sensing path and is out of scope here.)
+    for stale in ("120px spacing", "base_x = 320.0", "120.0); // 120px"):
+        assert stale not in main, f"stale pixel-space generator in main.rs: {stale}"
 
-    # Every call site is qualified — there is no shadowing local wrapper.
-    calls = re.findall(r"pose::derive_pose_from_sensing\s*\(", main)
-    assert len(calls) >= 5, f"expected live call sites, found {len(calls)}"
-    unqualified = re.findall(r"(?<!pose::)\bderive_pose_from_sensing\s*\(", main)
-    assert not unqualified, f"unqualified derive calls remain: {unqualified}"
+    # Every call site outside pose.rs (which may call itself in its own unit
+    # tests) must go through the module-qualified function. This catches an
+    # unqualified local wrapper or a second derive path in another module.
+    qualified_by_file: dict[str, int] = {}
+    for path, text in sources.items():
+        if path == "pose.rs":
+            continue
+        body = re.sub(r"\bfn\s+derive_pose_from_sensing\s*\(", "", text)
+        unqualified = re.findall(r"(?<!pose::)\bderive_pose_from_sensing\s*\(", body)
+        assert not unqualified, f"unqualified derive calls in {path}: {unqualified}"
+        qualified = re.findall(r"pose::derive_pose_from_sensing\s*\(", body)
+        if qualified:
+            qualified_by_file[path] = len(qualified)
+    assert set(qualified_by_file) == {"main.rs"}, qualified_by_file
+    assert sum(qualified_by_file.values()) >= 5, qualified_by_file
 
 
 def test_spread_bounds_are_enforced_in_source() -> None:
@@ -265,10 +299,43 @@ def test_spread_bounds_are_enforced_in_source() -> None:
     src = _source()
     assert "let total = total_persons.clamp(1, MAX_SYNTHETIC_PERSONS);" in src
     assert "let idx = person_idx.min(total - 1);" in src
-    assert re.search(r"let person_spread = \(\(idx as f64 - \(total as f64 - 1\.0\) / 2\.0\) \* PERSON_SPACING_M\)\s*\.clamp\(-MAX_PERSON_SPREAD_M, MAX_PERSON_SPREAD_M\);", src)
+    assert re.search(
+        r"let person_spread = \(\(idx as f64 - \(total as f64 - 1\.0\) / 2\.0\) "
+        r"\* PERSON_SPACING_M\)\s*\.clamp\(-MAX_PERSON_SPREAD_M, MAX_PERSON_SPREAD_M\);",
+        src,
+    )
     assert "let person_count = update.estimated_persons.unwrap_or(1).clamp(1, MAX_SYNTHETIC_PERSONS);" in src
-    assert _bound("MAX_SYNTHETIC_PERSONS") <= 20.0
-    assert _bound("MAX_PERSON_SPREAD_M") <= 6.0  # room half-width is 6 m
+    assert "unwrap_or(1).max(1)" not in src, "unbounded person count regressed"
+    # The bounded index must drive ids and zones too, not just the spread.
+    assert "id: (idx + 1) as u32," in src
+    assert 'zone: format!("zone_{}", idx + 1),' in src
+    assert "let conf_decay = (1.0 - idx as f64 * 0.15).clamp(MIN_CONF_DECAY, 1.0);" in src
+
+    max_persons = _bound("MAX_SYNTHETIC_PERSONS")
+    spacing = _bound("PERSON_SPACING_M")
+    max_spread = _bound("MAX_PERSON_SPREAD_M")
+    min_decay = _bound("MIN_CONF_DECAY")
+    assert 8 <= max_persons <= 20
+    assert 0 < spacing <= 1.0
+    assert 0 < min_decay <= 0.2
+    assert 0 < max_spread <= 6.0  # room half-width is 6 m
+    # With the declared constants the widest symmetric layout already fits
+    # the room, so the clamp is defence-in-depth rather than a silent rescale.
+    assert (max_persons - 1) / 2.0 * spacing <= max_spread
+
+
+def test_rust_unit_tests_pin_the_bounds() -> None:
+    """The Rust-side unit tests must keep covering the regression cases."""
+    src = _source()
+    assert "#[cfg(test)]" in src
+    for name in (
+        "empty_room_has_no_synthetic_persons",
+        "two_person_layout_is_symmetric_in_room_coordinates",
+        "inconsistent_index_and_count_fold_back_to_a_valid_slot",
+        "inflated_wire_person_count_is_capped",
+        "confidence_decay_is_floored_for_high_person_indices",
+    ):
+        assert re.search(rf"fn\s+{name}\s*\(", src), f"missing Rust unit test {name}"
 
 
 def test_person_spread_is_bounded_for_inconsistent_counts() -> None:
