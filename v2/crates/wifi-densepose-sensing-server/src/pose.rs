@@ -1,8 +1,33 @@
 //! Skeleton derivation, pose estimation, and temporal smoothing.
+//!
+//! This module is compiled into the `sensing-server` binary only (it is not
+//! declared in `lib.rs`). It must therefore use the binary's own live-path
+//! structs from the crate root — not the parallel copies in `crate::types` —
+//! so `derive_pose_from_sensing` can be called directly by the tick loop,
+//! WebSocket handlers and REST handlers without any type conversion.
 
-use crate::types::*;
+use crate::{BoundingBox, NodeState, PersonDetection, PoseKeypoint, SensingUpdate, MAX_BONE_CHANGE_RATIO};
 
-/// Expected bone lengths in pixel-space for the COCO-17 skeleton.
+/// Maximum number of synthetic skeletons the room-coordinate derivation will
+/// lay out. Real CSI counts are 1–3 (`score_to_person_count`), but
+/// `estimated_persons` arrives from the wire and must not be able to push a
+/// skeleton outside the room.
+pub const MAX_SYNTHETIC_PERSONS: usize = 16;
+
+/// Per-person spacing along room X, in meters.
+pub const PERSON_SPACING_M: f64 = 0.5;
+
+/// Hard ceiling on the person-center X offset, in meters. The Observatory
+/// field is 20 cells wide at 0.6 m/cell ⇒ world X spans ±6 m; keeping the
+/// center inside ±5 m leaves room for the ~0.4 m half-width of the skeleton.
+pub const MAX_PERSON_SPREAD_M: f64 = 5.0;
+
+/// Floor for the confidence decay applied to higher-index persons. Without
+/// this, `1 - idx * 0.15` goes negative for `idx > 6` and emits non-sensical
+/// negative confidence on a malformed/inflated person count.
+pub const MIN_CONF_DECAY: f64 = 0.1;
+
+/// COCO-17 bone connectivity for temporal smoothing (room coordinates, meters).
 pub const POSE_BONE_PAIRS: &[(usize, usize)] = &[
     (5, 7),
     (7, 9),
@@ -29,7 +54,13 @@ pub fn derive_single_person_pose(
     let cls = &update.classification;
     let feat = &update.features;
 
-    let conf_decay = 1.0 - person_idx as f64 * 0.15;
+    // Fail closed on inconsistent (person_idx, total_persons) pairs: clamp the
+    // count to a sane room-scale maximum and fold an out-of-range index back
+    // to the last valid slot. An unclamped pair such as 20/1 would otherwise
+    // put the skeleton ~10 m outside the 12 m-wide room.
+    let total = total_persons.clamp(1, MAX_SYNTHETIC_PERSONS);
+    let idx = person_idx.min(total - 1);
+    let conf_decay = (1.0 - idx as f64 * 0.15).clamp(MIN_CONF_DECAY, 1.0);
     let base_confidence = cls.confidence * (0.6 + 0.4 * ((feat.variance - 0.5) / 10.0).clamp(0.0, 1.0)) * conf_decay;
 
     let motion_score = (feat.motion_band_power / 15.0).clamp(0.0, 1.0);
@@ -39,15 +70,18 @@ pub fn derive_single_person_pose(
     let breath_phase = if let Some(ref vs) = update.vital_signs {
         let bpm = vs.breathing_rate_bpm.unwrap_or(15.0);
         let freq = (bpm / 60.0).clamp(0.1, 0.5);
-        (update.tick as f64 * freq * 0.02 * std::f64::consts::TAU + person_idx as f64 * 2.094).sin()
+        (update.tick as f64 * freq * 0.02 * std::f64::consts::TAU + idx as f64 * 2.094).sin()
     } else {
-        (update.tick as f64 * 0.02 + person_idx as f64 * 2.094).sin()
+        (update.tick as f64 * 0.02 + idx as f64 * 2.094).sin()
     };
 
     let pose_label = update.posture.as_deref().unwrap_or(if is_walking { "walking" } else { "standing" });
 
-    // Spread persons across the room using person_idx as an offset
-    let person_spread = (person_idx as f64 - (total_persons as f64 - 1.0) / 2.0) * 0.5;
+    // Symmetrical room-X spread, deterministically bounded to the room. The
+    // hard clamp is a second line of defence if the spacing/count policy
+    // changes later; with the constants above the largest offset is 3.75 m.
+    let person_spread = ((idx as f64 - (total as f64 - 1.0) / 2.0) * PERSON_SPACING_M)
+        .clamp(-MAX_PERSON_SPREAD_M, MAX_PERSON_SPREAD_M);
 
     let kp_names = [
         "nose", "left_eye", "right_eye", "left_ear", "right_ear",
@@ -91,7 +125,7 @@ pub fn derive_single_person_pose(
     let max_z = zs.iter().cloned().fold(f64::MIN, f64::max) + 0.1;
 
     PersonDetection {
-        id: (person_idx + 1) as u32,
+        id: (idx + 1) as u32,
         confidence: cls.confidence * conf_decay,
         keypoints,
         bbox: BoundingBox {
@@ -100,7 +134,7 @@ pub fn derive_single_person_pose(
             width: (max_x - min_x).max(0.3),
             height: (max_y - min_y).max(0.5),
         },
-        zone: format!("zone_{}", person_idx + 1),
+        zone: format!("zone_{}", idx + 1),
         position: [center_x, 0.0, center_z],
         motion_score,
         pose: update.posture.clone(),
@@ -207,7 +241,9 @@ pub fn derive_pose_from_sensing(update: &SensingUpdate) -> Vec<PersonDetection> 
     if !cls.presence {
         return vec![];
     }
-    let person_count = update.estimated_persons.unwrap_or(1).max(1);
+    // Cap the allocation as well as the per-person spread: `estimated_persons`
+    // is wire-fed, so an absurd count must not become an absurd allocation.
+    let person_count = update.estimated_persons.unwrap_or(1).clamp(1, MAX_SYNTHETIC_PERSONS);
     (0..person_count)
         .map(|idx| derive_single_person_pose(update, idx, person_count))
         .collect()
