@@ -6,8 +6,14 @@ import { z } from "zod";
 import type { RuviewConfig } from "../types.js";
 import { fetchVitals, resolveNodeId } from "./vitals-fetch.js";
 
+/**
+ * Input normalization: an explicit node id must survive trimming to a
+ * non-empty string. Blank / whitespace-only values are rejected at the single
+ * CallTool validation gate instead of silently resolving to the "default"
+ * node inside the handler.
+ */
 export const presenceNowSchema = z.object({
-  node_id: z.string().min(1).optional().describe("Target node id."),
+  node_id: z.string().trim().min(1).optional().describe("Target node id."),
   sensing_server_url: z.string().url().optional(),
 });
 export type PresenceNowInput = z.infer<typeof presenceNowSchema>;
