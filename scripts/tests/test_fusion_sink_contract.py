@@ -97,3 +97,42 @@ def test_mmwave_parsers_feed_the_fused_vitals_fields(bridge):
     assert hr and float(hr.group(1)) == pytest.approx(73.5)
     assert br and float(br.group(1)) == pytest.approx(17.0)
     assert presence and presence.group(1).upper() == "ON"
+
+
+def test_missing_or_null_vitals_are_not_fabricated_across_the_handoff(bridge, sink_source: str):
+    """Absent vitals stay absent — neither side invents a BPM.
+
+    When fusion has no reading (``None``), ``snapshot()`` must carry the
+    ``None`` through instead of coercing it to a number.  On the sink side
+    ``latest_event`` reads vitals with ``OPTIONAL MATCH`` and projects the raw
+    ``v.*`` aliases, while ``bolt_to_json`` maps a Bolt NULL to JSON null.  An
+    event with no ``HAS_VITALS`` node therefore comes back with null vitals,
+    never a fabricated 0/default: drifting to a mandatory MATCH, a
+    ``COALESCE(..., 0)`` default, or a non-null Bolt mapping breaks this.
+    """
+    # Fusion: an explicitly missing reading is preserved, never coerced to 0.
+    state = bridge.SensorState()
+    state.update(heart_rate=None, breathing_rate=None)
+    snapshot = state.snapshot()
+    assert snapshot["hr"] is None, "fusion fabricated a heart rate from a null reading"
+    assert snapshot["br"] is None, "fusion fabricated a breathing rate from a null reading"
+
+    # Isolate the ``latest_event`` tool body (plain-text sink source; no Neo4j).
+    start = sink_source.index("let latest_event = ")
+    end = sink_source.index('.with_description("Get the latest event', start)
+    latest_event = sink_source[start:end]
+
+    # An event with no HAS_VITALS node must still be returned, with null vitals.
+    assert "OPTIONAL MATCH (e)-[:HAS_VITALS]->(v)" in latest_event, (
+        "latest_event must not drop events whose vitals are missing"
+    )
+    for fused_key, cypher_alias in FUSION_TO_SINK.items():
+        if fused_key == "presence":
+            continue  # presence lives on the event, not the vitals node
+        assert cypher_alias in latest_event, f"latest_event no longer projects {fused_key!r}"
+    assert "COALESCE" not in latest_event.upper(), (
+        "latest_event fabricated a default vital value (COALESCE)"
+    )
+    assert "BoltType::Null(_) => Value::Null" in sink_source, (
+        "Bolt NULL must cross the wire as JSON null, not a fabricated value"
+    )
