@@ -169,6 +169,65 @@ def test_listener_explanation_string_is_normalised_to_tuple() -> None:
     assert evt.explanation == ("HR=120 baseline=80",)
 
 
+# ─── Malformed payload hardening ─────────────────────────────────────
+
+
+def test_malformed_numeric_fields_do_not_drop_event() -> None:
+    """MQTT payloads are untrusted: non-numeric confidence/timestamp must
+    not raise out of the decoder and swallow the state update."""
+    listener = SemanticPrimitiveListener()
+    received: list[SemanticPrimitiveEvent] = []
+    listener.on(SemanticPrimitive.FallRiskElevated, received.append)
+
+    evt = listener.handle_mqtt_message(
+        "homeassistant/sensor/wifi_densepose_aabb/fall_risk_elevated/state",
+        json.dumps({"state": "73", "confidence": "high", "timestamp": "n/a"}),
+    )
+
+    assert evt is not None
+    assert evt.state == "73"
+    assert evt.confidence == 0.0
+    assert evt.timestamp == 0.0
+    assert received == [evt]
+
+
+def test_non_finite_numeric_fields_fall_back_to_zero() -> None:
+    """NaN/Infinity are valid JSON floats but invalid confidence values."""
+    listener = SemanticPrimitiveListener()
+    for token in ("NaN", "Infinity", "-Infinity"):
+        evt = listener.handle_mqtt_message(
+            "homeassistant/sensor/wifi_densepose_aabb/fall_risk_elevated/state",
+            f'{{"state": "73", "confidence": {token}, "timestamp": {token}}}',
+        )
+        assert evt is not None
+        assert evt.confidence == 0.0
+        assert evt.timestamp == 0.0
+
+
+def test_scalar_explanation_is_ignored_without_dropping_event() -> None:
+    """`explanation: 42` is not iterable — keep the event with no reason."""
+    listener = SemanticPrimitiveListener()
+    evt = listener.handle_mqtt_message(
+        "homeassistant/binary_sensor/wifi_densepose_aabb/possible_distress/state",
+        json.dumps({"state": "ON", "explanation": 42}),
+    )
+    assert evt is not None
+    assert evt.state == "ON"
+    assert evt.explanation == ()
+
+
+def test_numeric_strings_are_still_parsed() -> None:
+    """The hardening must not regress valid numeric-string payloads."""
+    listener = SemanticPrimitiveListener()
+    evt = listener.handle_mqtt_message(
+        "homeassistant/sensor/wifi_densepose_aabb/fall_risk_elevated/state",
+        json.dumps({"state": "73", "confidence": "0.87", "timestamp": "1700000000.5"}),
+    )
+    assert evt is not None
+    assert evt.confidence == 0.87
+    assert evt.timestamp == 1700000000.5
+
+
 def test_event_is_frozen() -> None:
     evt = SemanticPrimitiveEvent(
         kind=SemanticPrimitive.SomeoneSleeping,

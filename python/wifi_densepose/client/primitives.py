@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import enum
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -155,6 +156,25 @@ class SemanticPrimitiveListener:
         return event
 
 
+def _coerce_float(value: Any, default: float = 0.0) -> float:
+    """Best-effort conversion of an untrusted numeric payload field.
+
+    MQTT state topics are attacker-adjacent: a producer (or a replayed
+    retained message) may publish a non-numeric or non-finite value for
+    ``confidence``/``timestamp``. A decoder must not raise on such input —
+    the event and all registered callbacks should still run. Non-numeric,
+    boolean, and non-finite values fall back to ``default``; numeric
+    strings are accepted as before.
+    """
+    if isinstance(value, bool):
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) else default
+
+
 def _decode_event(
     primitive: SemanticPrimitive,
     node_id: str,
@@ -209,14 +229,19 @@ def _decode_event(
     if isinstance(expl, str):
         expl_tuple: tuple[str, ...] = (expl,)
     else:
-        expl_tuple = tuple(str(x) for x in expl)
+        try:
+            expl_tuple = tuple(str(x) for x in expl)
+        except TypeError:
+            # A scalar such as `42` isn't iterable — treat it as no
+            # explanation rather than dropping the whole event.
+            expl_tuple = ()
 
     return SemanticPrimitiveEvent(
         kind=primitive,
         node_id=node_id,
         state=str(body.get("state", "")),
-        confidence=float(body.get("confidence", 0.0)),
+        confidence=_coerce_float(body.get("confidence", 0.0)),
         explanation=expl_tuple,
-        timestamp=float(body.get("timestamp", 0.0)),
+        timestamp=_coerce_float(body.get("timestamp", 0.0)),
         raw=body,
     )
