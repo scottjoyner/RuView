@@ -41,7 +41,7 @@ const testConfig: RuviewConfig = {
 
 describe("ruview.bfld.last_scan handler", () => {
   it("1. returns {ok:false, warn:true} when sensing-server is not reachable", async () => {
-    const r = await bfldLastScan({}, testConfig) as Record<string, unknown>;
+    const r = await bfldLastScan({ room: "living_room" }, testConfig) as Record<string, unknown>;
     expect(r["ok"]).toBe(false);
     expect(r["warn"]).toBe(true);
     expect(typeof r["error"]).toBe("string");
@@ -52,7 +52,7 @@ describe("ruview.bfld.last_scan handler", () => {
     // We simulate a malformed response by pointing to a server returning bad JSON.
     // Since no server is listening we still get the network error path — that's fine.
     // The malformed-shape guard is unit-tested separately via direct invocation.
-    const r = await bfldLastScan({ node_id: "test-node" }, testConfig) as Record<string, unknown>;
+    const r = await bfldLastScan({ node_id: "test-node", room: "living_room" }, testConfig) as Record<string, unknown>;
     expect(r["ok"]).toBe(false);
     expect(r["warn"]).toBe(true);
   });

@@ -29,6 +29,16 @@ export const bfldLastScanSchema = z.object({
     .min(1)
     .optional()
     .describe("Target node id. Omit to use the single active node."),
+  /**
+   * A BFLD scan is always scoped to a named room. Require an explicit,
+   * non-blank room so an empty/whitespace-only value cannot silently select
+   * an unnamed room at the single CallTool validation gate (ADR-264 O5).
+   */
+  room: z
+    .string()
+    .trim()
+    .min(1)
+    .describe("Named room the BFLD scan belongs to (e.g. 'living_room')."),
   sensing_server_url: z
     .string()
     .url()
